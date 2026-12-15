@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in release.json CHANGES.txt Spec-kit-Setup-Sources-Windows-x64.zip Spec-kit-Setup-Sources-macOS-arm64.zip; do
-            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$f"
+            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" --jq .content | base64 --decode > "$f"
           done
           python3 - <<'PY'
           import hashlib, json, pathlib, re, zipfile
@@ -91,7 +91,7 @@ jobs:
           printf '%s' "$PROOF" | base64 -d > release.sigstore.json
           files=(release.json CHANGES.txt Spec-kit-Setup-Sources-Windows-x64.zip Spec-kit-Setup-Sources-macOS-arm64.zip)
           for f in "${files[@]}"; do
-            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$f"
+            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" --jq .content | base64 --decode > "$f"
             gh attestation verify "$f" --repo "$GH_REPO" --bundle release.sigstore.json --cert-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/heads/main" --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
           done
           version=$(jq -er .version release.json)

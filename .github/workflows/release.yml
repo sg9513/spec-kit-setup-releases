@@ -1,0 +1,116 @@
+name: Publish Spec-kit Setup configuration
+on:
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: setup-configuration-main
+  cancel-in-progress: false
+env:
+  GH_REPO: sg9513/spec-kit-setup-releases
+  GH_PROMPT_DISABLED: '1'
+  GH_NO_UPDATE_NOTIFIER: '1'
+jobs:
+  provenance:
+    if: github.repository_id == '1497348241' && github.repository_owner_id == '155427946' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      proof: ${{ steps.export.outputs.proof }}
+    steps:
+      - name: Check the exact release inputs at the triggering commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in release.json CHANGES.txt Spec-kit-Setup-Sources-Windows-x64.zip Spec-kit-Setup-Sources-macOS-arm64.zip; do
+            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$f"
+          done
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re, zipfile
+          m = json.loads(pathlib.Path('release.json').read_bytes())
+          assert set(m) == {'action','algorithm','channel','files','ownerId','product','repoId','sequence','version'}
+          assert (m['repoId'],m['ownerId']) == (1497348241,155427946)
+          assert m['action']=='install-sources-v1' and m['channel']=='stable' and m['product']=='Spec-kit Setup'
+          assert m['algorithm']=='github-actions-sigstore-v1'
+          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',m['version']) and type(m['sequence']) is int
+          assert set(m['files'])=={'CHANGES.txt','Spec-kit-Setup-Sources-Windows-x64.zip','Spec-kit-Setup-Sources-macOS-arm64.zip'}
+          for name,meta in m['files'].items():
+              b=pathlib.Path(name).read_bytes()
+              assert 0<len(b)<=8192 and meta==[len(b),hashlib.sha256(b).hexdigest()]
+              if name.endswith('.zip'):
+                  with zipfile.ZipFile(name) as z:
+                      assert z.namelist()==['install-sources.json'] and not z.comment
+                      item,=z.infolist()
+                      assert item.compress_type==0 and item.file_size<=4096 and not item.extra and not item.comment
+                      config=json.loads(z.read(item))
+                      assert set(config)=={'schema','platform','folder','files','delays','retryExit'}
+                      assert config['schema']==1 and config['folder']=='Spec-kit Setup'
+                      assert config['platform']==name[23:-4].lower()
+                      assert set(config['files'])<={'claude','codex','git','PowerShell','orca','uv'}
+                      assert all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,119}',v) for v in config['files'].values())
+                      assert set(config['retryExit'])<={18,52,56} and all(type(d) is int and 1<=d<=15 for d in config['delays'])
+          PY
+      - name: Attest the manifest, notes and both packages
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            release.json
+            CHANGES.txt
+            Spec-kit-Setup-Sources-Windows-x64.zip
+            Spec-kit-Setup-Sources-macOS-arm64.zip
+          create-storage-record: false
+          show-summary: false
+      - name: Pass only the signed bundle
+        id: export
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          test -s "$BUNDLE"
+          printf 'proof=%s\n' "$(base64 -w0 "$BUNDLE")" >> "$GITHUB_OUTPUT"
+  release:
+    needs: provenance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify origin, check for duplicates and publish a complete draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROOF: ${{ needs.provenance.outputs.proof }}
+        run: |
+          set -euo pipefail
+          test -n "$PROOF"
+          printf '%s' "$PROOF" | base64 -d > release.sigstore.json
+          files=(release.json CHANGES.txt Spec-kit-Setup-Sources-Windows-x64.zip Spec-kit-Setup-Sources-macOS-arm64.zip)
+          for f in "${files[@]}"; do
+            gh api "repos/$GH_REPO/contents/$f?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$f"
+            gh attestation verify "$f" --repo "$GH_REPO" --bundle release.sigstore.json --cert-identity "https://github.com/$GH_REPO/.github/workflows/release.yml@refs/heads/main" --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          version=$(jq -er .version release.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name' > versions
+          if grep -Fxq "$tag" versions; then echo 'Existing release or draft. No changes.'; exit 0; fi
+          gh api --paginate "repos/$GH_REPO/tags?per_page=100" --jq '.[].name' >> versions
+          test "$(printf '%s\n' "$tag" | cat versions - | sort -V | tail -1)" = "$tag"
+          if grep -Fxq "$tag" versions; then echo 'Tag already exists. No changes.'; exit 0; fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Spec-kit Setup $version" --notes '' --draft "${files[@]}" release.sigstore.json
+          gh release view "$tag" --json assets > assets.json
+          python3 - "${files[@]}" release.sigstore.json <<'PY'
+          import hashlib,json,pathlib,sys
+          items=json.load(open('assets.json'))['assets']
+          assert len(items)==5 and {a['name'] for a in items}==set(sys.argv[1:])
+          for a in items:
+              b=pathlib.Path(a['name']).read_bytes()
+              assert len(b)==a['size'] and 'sha256:'+hashlib.sha256(b).hexdigest()==a['digest']
+          PY
+          gh release edit "$tag" --draft=false --latest
